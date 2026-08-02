@@ -11,6 +11,7 @@ All notable changes to Ally Center will be documented in this file.
 
 ### Bug Fixes
 
+- Download Mode now actually turns the screen off. It previously wrote `0` to the backlight, which only *dims* the ROG Ally X panel — the backlight stays visibly lit. The panel is now slept through gamescope (`drm_sleep_internal_screen`), falling back to the old brightness behaviour with a warning if that is unavailable
 - Fixed the Charge Limit slider, which silently did nothing on the ROG Ally X — it wrote to an `asus-nb-wmi` platform path that does not exist on the device, skipped the write, and reported success anyway
 - Charge Limit now writes to the real attribute (`/sys/class/power_supply/BAT*/charge_control_end_threshold`, registered by the `asus_wmi` battery hook), reads it back to confirm it stuck, and reports the control as unavailable when no attribute is present
 - Charge Limit now displays the live value from the hardware instead of a possibly stale saved setting

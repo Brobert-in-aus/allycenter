@@ -28,6 +28,10 @@ ASUS_WMI_PATH = "/sys/devices/platform/asus-nb-wmi"
 ALLY_LED_PATH = "/sys/class/leds/ally:rgb:joystick_rings"
 FAN_CURVE_PATH = "/sys/devices/platform/asus-nb-wmi/fan_curve_enable"
 PWM_PATH = "/sys/devices/platform/asus-nb-wmi/hwmon"
+# NOTE: ryzenadj is NOT installed on SteamOS (verified on a ROG Ally X running
+# SteamOS 3.9), so every code path gated on this constant silently does nothing
+# on that device. TDP there is driven through the asus-armoury firmware
+# attributes or the legacy asus-wmi ppt_* sysfs knobs instead.
 RYZENADJ_PATH = "/usr/bin/ryzenadj"
 ALLY_CONTROLLER_PATH = "/sys/devices/platform/asus-nb-wmi"
 
@@ -52,6 +56,46 @@ def find_charge_limit_path() -> Optional[str]:
         for match in sorted(glob.glob(pattern)):
             return match
     return None
+
+
+GAMESCOPECTL_PATH = "/usr/bin/gamescopectl"
+
+
+def gamescope_sleep_screen(asleep: bool) -> bool:
+    """Actually power the internal panel down, via gamescope.
+
+    Writing 0 to the backlight only *dims* this panel — it stays visibly lit —
+    and `bl_power` is accepted but ignored by amdgpu, so neither turns the
+    screen off. gamescope owns the display as DRM master, and its
+    drm_sleep_internal_screen convar is the only thing that genuinely blanks it.
+
+    Two traps, both silent:
+      - It must run as the `deck` user with BOTH DISPLAY and XDG_RUNTIME_DIR
+        set. gamescopectl exits 0 either way, so a missing XDG_RUNTIME_DIR does
+        nothing at all and looks like success.
+      - Never invoke the convar with no value to read it back — that *sets* it
+        to the default rather than querying, which silently wakes the screen.
+    """
+    if not os.path.exists(GAMESCOPECTL_PATH):
+        decky.logger.warning("gamescopectl not found; cannot sleep the panel")
+        return False
+    try:
+        result = subprocess.run(
+            ["sudo", "-u", "deck", "env", "DISPLAY=:0",
+             "XDG_RUNTIME_DIR=/run/user/1000",
+             GAMESCOPECTL_PATH, "drm_sleep_internal_screen",
+             "1" if asleep else "0"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode != 0:
+            decky.logger.error(
+                f"gamescopectl failed ({result.returncode}): "
+                f"{(result.stderr or result.stdout).strip()[:160]}")
+            return False
+        return True
+    except Exception as e:
+        decky.logger.error(f"gamescopectl call raised: {e}")
+        return False
 
 
 def read_charge_limit_state() -> Optional[int]:
@@ -881,6 +925,9 @@ class Plugin:
                 # the system permanently inhibited.
                 self._stop_sleep_inhibitor()
 
+                # Wake the panel first, then restore brightness underneath it.
+                gamescope_sleep_screen(False)
+
                 # Restore brightness to saved value
                 with open(max_file, 'r') as f:
                     max_brightness = int(f.read().strip())
@@ -914,10 +961,17 @@ class Plugin:
                 await self.save_settings()
                 decky.logger.info(f"Saved brightness: {current}, profile: {self.settings['saved_profile']}")
                 
-                # Set brightness to minimum
-                with open(brightness_file, 'w') as f:
-                    f.write("0")
-                decky.logger.info("Screen brightness set to 0")
+                # Actually sleep the panel. Brightness 0 alone only dims it —
+                # the backlight stays visibly on — so that is the fallback, not
+                # the mechanism.
+                if gamescope_sleep_screen(True):
+                    decky.logger.info("Internal panel slept via gamescope")
+                else:
+                    with open(brightness_file, 'w') as f:
+                        f.write("0")
+                    decky.logger.warning(
+                        "Could not sleep the panel; fell back to brightness 0 "
+                        "(dims only, screen stays lit)")
                 
                 # Set to download/5W profile
                 await self.set_performance_profile("download")
