@@ -7,6 +7,7 @@ All notable changes to Ally Center will be documented in this file.
 ### New Features
 
 - Added an optional Download Mode toggle to prevent idle sleep, suspend, and hibernation while downloads are running
+- Saved hardware settings (charge limit, SMT, CPU boost, RGB, MCU powersave, TDP, fan mode) are now reapplied when the plugin loads, so they survive Decky restarts and reboots. Each setting is restored independently — one failure is logged and skipped rather than aborting the rest
 
 ### Bug Fixes
 

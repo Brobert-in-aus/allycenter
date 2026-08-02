@@ -53,6 +53,16 @@ def find_charge_limit_path() -> Optional[str]:
             return match
     return None
 
+
+def read_charge_limit_state() -> Optional[int]:
+    """The limit recorded in the shared state file, if any."""
+    try:
+        with open(CHARGE_LIMIT_STATE_FILE, 'r') as f:
+            value = int(f.read().strip())
+        return value if 20 <= value <= 100 else None
+    except Exception:
+        return None
+
 # Preset power profiles with sensible defaults for the Z1 Extreme
 PERFORMANCE_PROFILES = {
     "download": {
@@ -98,6 +108,7 @@ class Plugin:
         """Main entry point for the plugin"""
         self.settings_path = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
         await self.load_settings()
+        await self._apply_saved_settings()
         decky.logger.info("Ally Center initialized")
 
     async def _unload(self):
@@ -142,6 +153,75 @@ class Plugin:
                 json.dump(self.settings, f, indent=2)
         except Exception as e:
             decky.logger.error(f"Failed to save settings: {e}")
+
+    async def _apply_saved_settings(self):
+        """Restore persisted hardware settings after a plugin or system restart."""
+        async def apply_step(name, action):
+            try:
+                result = await action()
+                if result is False:
+                    decky.logger.warning(f"Saved setting restore skipped or failed: {name}")
+            except Exception as e:
+                decky.logger.error(f"Failed to restore saved setting {name}: {e}")
+
+        # ally-charge-limit.service owns this value at boot and after resume, so
+        # its state file wins over settings.json — otherwise a stale saved value
+        # would silently override the limit on every Decky restart.
+        saved_limit = read_charge_limit_state()
+        if saved_limit is None:
+            saved_limit = self.settings.get("charge_limit")
+        if saved_limit is not None:
+            await apply_step(
+                "charge_limit",
+                lambda: self.set_charge_limit(saved_limit)
+            )
+
+        if "smt_enabled" in self.settings:
+            await apply_step(
+                "smt_enabled",
+                lambda: self.set_smt_enabled(self.settings["smt_enabled"])
+            )
+
+        if "cpu_boost_enabled" in self.settings:
+            await apply_step(
+                "cpu_boost_enabled",
+                lambda: self.set_cpu_boost_enabled(self.settings["cpu_boost_enabled"])
+            )
+
+        await apply_step("rgb", self._apply_rgb)
+        await apply_step(
+            "mcu_powersave",
+            lambda: self._set_mcu_powersave(not self.settings.get("rgb_enabled", True))
+        )
+
+        if self.settings.get("use_external_tdp", False):
+            decky.logger.info("Skipping saved TDP/fan restore because external TDP management is enabled")
+            decky.logger.info("Applied saved settings")
+            return
+
+        if self.settings.get("tdp_override", False):
+            if "custom_tdp" in self.settings:
+                await apply_step(
+                    "custom_tdp",
+                    lambda: self.set_tdp(self.settings["custom_tdp"])
+                )
+            if "fan_mode" in self.settings:
+                await apply_step(
+                    "fan_mode",
+                    lambda: self.set_fan_mode(self.settings["fan_mode"])
+                )
+        elif "current_profile" in self.settings:
+            await apply_step(
+                "current_profile",
+                lambda: self.set_performance_profile(self.settings["current_profile"])
+            )
+        elif "fan_mode" in self.settings:
+            await apply_step(
+                "fan_mode",
+                lambda: self.set_fan_mode(self.settings["fan_mode"])
+            )
+
+        decky.logger.info("Applied saved settings")
 
     async def get_settings(self) -> dict:
         return self.settings
@@ -714,8 +794,8 @@ class Plugin:
             return True
 
         try:
-            # Watch the backend PID so the lock self-releases if Decky or the
-            # plugin crashes instead of unloading cleanly.
+            # The child watches this backend PID so the lock self-releases if
+            # Decky or the plugin crashes instead of unloading cleanly.
             self.sleep_inhibitor = subprocess.Popen(
                 [
                     "/usr/bin/systemd-inhibit",
@@ -773,7 +853,7 @@ class Plugin:
         return self.settings.get("download_mode_prevent_sleep", True)
 
     async def set_download_mode_sleep_inhibition(self, enabled: bool) -> bool:
-        """Update the preference and apply it while Download Mode is active."""
+        """Update the preference and apply it immediately while Download Mode is active."""
         enabled = bool(enabled)
 
         if self.screen_off:
@@ -819,8 +899,8 @@ class Plugin:
                 self.screen_off = False
             else:
                 # Acquire the optional lock before blanking the display. If the
-                # user enabled it but inhibition is unavailable, leave Download
-                # Mode off rather than failing silently.
+                # user has enabled it but inhibition is unavailable, leave
+                # Download Mode off rather than fail silently.
                 if self.settings.get("download_mode_prevent_sleep", True):
                     if not await self._start_sleep_inhibitor():
                         return False
